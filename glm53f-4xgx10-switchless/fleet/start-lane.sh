@@ -13,8 +13,12 @@ FLEET=${FLEET:-$HERE/fleet.conf}
 DRY_RUN=${DRY_RUN:-0}
 PORT=${PORT:-9000}
 MODEL_NAME=${MODEL_NAME:-glm53f}
-VISION=${VISION:-0}   # vision needs the ORIGINAL checkpoint's visual weights on rank 0 (vision.safetensors or the
-                      # sharded NVFP4 checkpoint with model.visual.* keys) — neither is on polgas today: OPEN ITEM
+# Vision sidecar: needs the visual.* weights + config.json + processor_config.json on rank 0. We export them from
+# the checkpoint's shards as ONE vision.safetensors (1.05 GiB BF16, 347 tensors, strict-load verified) on polgas —
+# no 191G checkpoint restore needed. Default VISION=1 when that file is present.
+VISION_DIR=${VISION_DIR:-/home/dakeldani/models/glm53f-vision}
+VISION_PY=${VISION_PY:-$( [[ -x $HOME/venvs/glm53f-vision/bin/python ]] && echo "$HOME/venvs/glm53f-vision/bin/python" || echo python3 )}
+VISION=${VISION:-$( [[ -f $VISION_DIR/vision.safetensors ]] && echo 1 || echo 0 )}
 VISION_PORT=${VISION_PORT:-18950}
 ENGINE_SOCK=${ENGINE_SOCK:-/tmp/glm53f-engine.sock}
 ADMIN_SOCK=${ADMIN_SOCK:-/tmp/glm53f-admin.sock}
@@ -33,6 +37,12 @@ die() { echo "[E] $*" >&2; exit 1; }
 [[ -f $FLEET ]] || die "no fleet file $FLEET"
 [[ -x $RANK_BIN ]] || die "no engine binary $RANK_BIN (cmake --build engine/build)"
 [[ -x $FRONT_BIN ]] || die "no frontend binary $FRONT_BIN (cargo build --release --manifest-path frontend/Cargo.toml)"
+if [[ $VISION == 1 ]]; then
+  [[ -f $VISION_DIR/vision.safetensors ]] || die "VISION=1 but no $VISION_DIR/vision.safetensors (export it from the checkpoint's model.visual.* shards)"
+  [[ -f $VISION_DIR/config.json ]] || die "VISION=1 but no $VISION_DIR/config.json (the sidecar reads vision_config from it)"
+  "$VISION_PY" -c "from transformers.models.glm5_next.modeling_glm5_next import Glm5NextVisionModel" 2>/dev/null \
+    || die "VISION=1 but $VISION_PY has no transformers with glm5_next (venv: ~/venvs/glm53f-vision)"
+fi
 
 # --- :9000 guard: never fight another lane for the port --------------------------------------------------------------
 if holder=$(ss -ltnpH "sport = :$PORT" 2>/dev/null | head -1) && [[ -n $holder ]]; then
@@ -56,7 +66,7 @@ glm53f lane plan (fleet: $FLEET)
   rank 2  dagul   (same over ssh)
   rank 3  bab     (same over ssh)
   front   glm53ffront --listen 0.0.0.0:$PORT --engine-socket $ENGINE_SOCK --model-name $MODEL_NAME --admin-socket $ADMIN_SOCK
-  vision  $( [[ $VISION == 1 ]] && echo "tools/vision/vision_encoder.py on 127.0.0.1:$VISION_PORT" || echo "off (VISION=0)" )
+  vision  $( [[ $VISION == 1 ]] && echo "tools/vision/vision_encoder.py on 127.0.0.1:$VISION_PORT (model $VISION_DIR, py $VISION_PY)" || echo "off (VISION=0)" )
   logs    $LOG_DIR/rank{0..3}.log, front.log, vision.log
 EOF
 }
@@ -113,7 +123,7 @@ echo "[3/3] frontend on :$PORT"
 setsid nohup "$FRONT_BIN" --listen "0.0.0.0:$PORT" --engine-socket "$ENGINE_SOCK" --model-name "$MODEL_NAME" \
   --admin-socket "$ADMIN_SOCK" --table-file "$TABLE_FILE" > "$LOG_DIR/front.log" 2>&1 < /dev/null &
 if [[ $VISION == 1 ]]; then
-  setsid nohup python3 "$REPO/tools/vision/vision_encoder.py" --model "$WEIGHTS_DIR" --host 127.0.0.1 \
+  setsid nohup "$VISION_PY" "$REPO/tools/vision/vision_encoder.py" --model "$VISION_DIR" --host 127.0.0.1 \
     --port "$VISION_PORT" --max-images 100 > "$LOG_DIR/vision.log" 2>&1 < /dev/null &
 fi
 for i in $(seq 1 60); do
