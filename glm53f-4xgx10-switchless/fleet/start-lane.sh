@@ -74,9 +74,17 @@ EOF
 # --- ring_test first: RingBus over a switched mesh is untested; fail loudly, never half-serve -------------------------
 ring_test() {
   echo "[i] ring_test across all four boxes (RingBus over the switch is untested — this is the gate)"
+  # ring_test binds TCP :18620 on each rank's ring-link address (engine/comm/ring.h: port = 18620, not a CLI
+  # option). A serving lane's engine owns that port on the same addresses, so the gate CANNOT run beside a live
+  # lane — it is a window action, like the lane start itself. Say so instead of dumping core on bind().
+  if holder=$(ss -ltnpH "sport = :18620" 2>/dev/null | head -1) && [[ -n $holder ]]; then
+    echo "[E] TCP :18620 is held: $holder" >&2
+    die "ring_test needs :18620 free on the ring-link addresses; a serving lane's engine holds it — run the gate in the lane window"
+  fi
   mkdir -p "$LOG_DIR"
   local r=1 w
   for w in "${WORKERS[@]}"; do
+    ssh -o BatchMode=yes "$w" "mkdir -p $(dirname "$WORKER_FLEET") $LOG_DIR" || die "cannot prepare $w"
     scp -q -o BatchMode=yes "$RING_TEST" "$w:/home/dakeldani/ring_test"
     scp -q -o BatchMode=yes "$FLEET" "$w:$WORKER_FLEET"
     ssh -o BatchMode=yes "$w" "setsid nohup /home/dakeldani/ring_test --fleet $WORKER_FLEET --rank $r correct integrity latency > $LOG_DIR/ring_test.$r.log 2>&1 < /dev/null &" 
