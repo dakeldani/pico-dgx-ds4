@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # glm53f lane runner for our switched mesh (barako CRS804) — built 2026-12-02 for polgas.local's fleet.
 # The recipe ships no launcher for a switched mesh (only the switchless-ring example), so this is ours:
-#   rank 0 on this box (polgas): glm53f_rank + glm53ffront on 0.0.0.0:9000 + the vision sidecar
+#   rank 0 on this box (polgas): glm53f_rank + glm53ffront serve on 127.0.0.1:9000 + 192.168.50.210:9000 + the vision sidecar
 #   ranks 1..3 over ssh (tomas, dagul, bab): glm53f_rank only
 # Idempotent: no-op when the lane is already serving. DRY_RUN=1 prints the plan and runs ring_test only.
 # The lane binds :9000, the port every serving lane on this fleet uses — it refuses to start when another
@@ -24,6 +24,12 @@ ENGINE_SOCK=${ENGINE_SOCK:-/tmp/glm53f-engine.sock}
 ADMIN_SOCK=${ADMIN_SOCK:-/tmp/glm53f-admin.sock}
 TABLE_FILE=${TABLE_FILE:-$HOME/glm53f-lane/sessions.json}
 LOG_DIR=${LOG_DIR:-$HOME/glm53f-lane}
+# The frontend tokenises; its compiled default (/srv/spark-llm/.../tokenizer.json) does not exist on this
+# box, so point --tokenizer at the served checkpoint's own tokenizer (copied here, hash-verified).
+TOKENIZER=${TOKENIZER:-$HOME/models/glm53f-glw/tokenizer.json}
+# glm53ffront serve() refuses an unspecified address (0.0.0.0): listen on loopback and on the LAN address
+# the gateway's extra_hosts pin reaches.
+LAN_IP=${LAN_IP:-192.168.50.210}
 RANK_BIN=${RANK_BIN:-$REPO/engine/build/server/glm53f_rank}
 FRONT_BIN=${FRONT_BIN:-$REPO/frontend/target/release/glm53ffront}
 RING_TEST=${RING_TEST:-$REPO/engine/build/comm/ring_test}
@@ -37,6 +43,7 @@ die() { echo "[E] $*" >&2; exit 1; }
 [[ -f $FLEET ]] || die "no fleet file $FLEET"
 [[ -x $RANK_BIN ]] || die "no engine binary $RANK_BIN (cmake --build engine/build)"
 [[ -x $FRONT_BIN ]] || die "no frontend binary $FRONT_BIN (cargo build --release --manifest-path frontend/Cargo.toml)"
+[[ -f $TOKENIZER ]] || die "no tokenizer at $TOKENIZER — the frontend tokenises; copy the checkpoint's tokenizer.json there"
 if [[ $VISION == 1 ]]; then
   [[ -f $VISION_DIR/vision.safetensors ]] || die "VISION=1 but no $VISION_DIR/vision.safetensors (export it from the checkpoint's model.visual.* shards)"
   [[ -f $VISION_DIR/config.json ]] || die "VISION=1 but no $VISION_DIR/config.json (the sidecar reads vision_config from it)"
@@ -65,7 +72,7 @@ glm53f lane plan (fleet: $FLEET)
   rank 1  tomas   (same over ssh)
   rank 2  dagul   (same over ssh)
   rank 3  bab     (same over ssh)
-  front   glm53ffront --listen 0.0.0.0:$PORT --engine-socket $ENGINE_SOCK --model-name $MODEL_NAME --admin-socket $ADMIN_SOCK
+  front   glm53ffront serve --listen 127.0.0.1:$PORT --listen $LAN_IP:$PORT --engine-socket $ENGINE_SOCK --model-name $MODEL_NAME --admin-socket $ADMIN_SOCK --tokenizer $TOKENIZER
   vision  $( [[ $VISION == 1 ]] && echo "tools/vision/vision_encoder.py on 127.0.0.1:$VISION_PORT (model $VISION_DIR, py $VISION_PY)" || echo "off (VISION=0)" )
   logs    $LOG_DIR/rank{0..3}.log, front.log, vision.log
 EOF
@@ -128,8 +135,9 @@ for i in $(seq 1 240); do
 done
 [[ -S $ENGINE_SOCK ]] || die "engine socket $ENGINE_SOCK did not appear — see $LOG_DIR/rank0.log"
 echo "[3/3] frontend on :$PORT"
-setsid nohup "$FRONT_BIN" --listen "0.0.0.0:$PORT" --engine-socket "$ENGINE_SOCK" --model-name "$MODEL_NAME" \
-  --admin-socket "$ADMIN_SOCK" --table-file "$TABLE_FILE" > "$LOG_DIR/front.log" 2>&1 < /dev/null &
+setsid nohup "$FRONT_BIN" serve --listen "127.0.0.1:$PORT" --listen "$LAN_IP:$PORT" --engine-socket "$ENGINE_SOCK" \
+  --model-name "$MODEL_NAME" --admin-socket "$ADMIN_SOCK" --table-file "$TABLE_FILE" --tokenizer "$TOKENIZER" \
+  > "$LOG_DIR/front.log" 2>&1 < /dev/null &
 if [[ $VISION == 1 ]]; then
   setsid nohup "$VISION_PY" "$REPO/tools/vision/vision_encoder.py" --model "$VISION_DIR" --host 127.0.0.1 \
     --port "$VISION_PORT" --max-images 100 > "$LOG_DIR/vision.log" 2>&1 < /dev/null &
